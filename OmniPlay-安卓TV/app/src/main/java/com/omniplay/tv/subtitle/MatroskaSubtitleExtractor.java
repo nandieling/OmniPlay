@@ -26,15 +26,23 @@ public final class MatroskaSubtitleExtractor {
     private static final long ID_TRACK_ENTRY = 0xAEL;
     private static final long ID_TRACK_NUMBER = 0xD7L;
     private static final long ID_TRACK_TYPE = 0x83L;
-    private static final long ID_FLAG_DEFAULT = 0x55AAL;
+    // FlagDefault 是 0x88，0x55AA 是 FlagForced：mkvmerge 用 --default-track 0:0 写出的是 0x88=0，
+    // 用 --forced-track 0:1 写出的是 0x55AA=1，ffprobe 也按这个读回 default / forced。这里以前取的是
+    // 0x55AA，等于把「强制轨」当成「默认轨」，容器真正标出来的那条默认轨反倒看不见。
+    private static final long ID_FLAG_DEFAULT = 0x88L;
     private static final long ID_CODEC_ID = 0x86L;
     private static final long ID_CODEC_PRIVATE = 0x63A2L;
+    // 语言有两种写法：mkvmerge 把三字母 ISO 639-2 写成 0x22B59C、把 BCP 47 写成 0x22B59D；
+    // 规范里的那一对是 0x4D7B（Language）和它的母元素 0x4D7B1（Languages），MakeMKV 那类压制用这个。
     private static final long ID_LANGUAGE_LEGACY = 0x22B59CL;
-    private static final long ID_LANGUAGES = 0x4D7B1CL;
-    private static final long ID_LANGUAGE = 0x4D7BBL;
+    private static final long ID_LANGUAGE_IETF = 0x22B59DL;
+    private static final long ID_LANGUAGES = 0x4D7B1L;
+    private static final long ID_LANGUAGE = 0x4D7BL;
     private static final long ID_TRACK_NAME = 0x536EL;
     private static final long ID_DEFAULT_DURATION = 0x23E383L;
-    private static final long ID_CLUSTER = 0x1C53BB6BL;
+    // 簇是 0x1F43B675；0x1C53BB6B 是 Cues 索引。这两个曾经写串过，
+    // 结果一个簇都没认出来，内封字幕抽出来永远是空的。
+    private static final long ID_CLUSTER = 0x1F43B675L;
     private static final long ID_TIMECODE = 0xE7L;
     private static final long ID_SIMPLE_BLOCK = 0xA3L;
     private static final long ID_BLOCK_GROUP = 0xA0L;
@@ -225,9 +233,11 @@ public final class MatroskaSubtitleExtractor {
     private void readTrackEntry(Walker entry, Structure found) throws IOException {
         int trackNumber = 0;
         int trackType = 0;
-        int flagDefault = 0;
+        // Matroska 的 FlagDefault 不写就等于 1：压制组经常省掉它，省掉的那条正是默认轨。
+        int flagDefault = 1;
         String codecId = "";
-        String language = "und";
+        String legacyLanguage = "und";
+        String ietfLanguage = "";
         String name = "";
         byte[] codecPrivate = new byte[0];
         Walker cursor = new Walker(entry.payloadStart, entry.payloadEnd, entry);
@@ -243,11 +253,14 @@ public final class MatroskaSubtitleExtractor {
             } else if (cursor.id == ID_CODEC_PRIVATE) {
                 codecPrivate = cursor.payload();
             } else if (cursor.id == ID_LANGUAGE_LEGACY || cursor.id == ID_LANGUAGE) {
-                language = new String(cursor.payload(), StandardCharsets.UTF_8).trim();
+                legacyLanguage = new String(cursor.payload(), StandardCharsets.UTF_8).trim();
+            } else if (cursor.id == ID_LANGUAGE_IETF) {
+                ietfLanguage = new String(cursor.payload(), StandardCharsets.UTF_8).trim();
             } else if (cursor.id == ID_LANGUAGES) {
+                // Languages 母元素里是一条条 BCP 47 语言，取最后一条。
                 Walker nested = new Walker(cursor.payloadStart, cursor.payloadEnd, cursor);
                 while (nested.advance() && nested.id == ID_LANGUAGE) {
-                    language = new String(nested.payload(), StandardCharsets.UTF_8).trim();
+                    ietfLanguage = new String(nested.payload(), StandardCharsets.UTF_8).trim();
                 }
             } else if (cursor.id == ID_TRACK_NAME) {
                 name = new String(cursor.payload(), StandardCharsets.UTF_8).trim();
@@ -261,6 +274,8 @@ public final class MatroskaSubtitleExtractor {
         if (format == null) {
             return;
         }
+        // BCP 47 那份更准（zh-Hans / zh-Hant 分得开），有它就用它，没有再退回三字母那份。
+        String language = ietfLanguage.isEmpty() ? legacyLanguage : ietfLanguage;
         found.tracks.add(new Track(trackNumber, codecId, normalizeLanguage(language), name,
                 flagDefault != 0, format, codecPrivate));
     }
@@ -306,6 +321,74 @@ public final class MatroskaSubtitleExtractor {
             case "ko":
             case "kor":
                 return "ko";
+            case "fr":
+            case "fre":
+            case "fra":
+                return "fr";
+            case "de":
+            case "ger":
+            case "deu":
+                return "de";
+            case "es":
+            case "spa":
+                return "es";
+            case "it":
+            case "ita":
+                return "it";
+            case "pt":
+            case "por":
+                return "pt";
+            case "ru":
+            case "rus":
+                return "ru";
+            case "nl":
+            case "dut":
+            case "nld":
+                return "nl";
+            case "sv":
+            case "swe":
+                return "sv";
+            case "da":
+            case "dan":
+                return "da";
+            case "pl":
+            case "pol":
+                return "pl";
+            case "tr":
+            case "tur":
+                return "tr";
+            case "el":
+            case "ell":
+            case "gre":
+                return "el";
+            case "ar":
+            case "ara":
+                return "ar";
+            case "hi":
+            case "hin":
+                return "hi";
+            case "th":
+            case "tha":
+                return "th";
+            case "vi":
+            case "vie":
+                return "vi";
+            case "id":
+            case "ind":
+                return "id";
+            case "uk":
+            case "ukr":
+                return "uk";
+            case "cs":
+            case "ces":
+            case "cze":
+                return "cs";
+            case "hu":
+            case "hun":
+                return "hu";
+            case "he":
+            case "heb":
+                return "he";
             default:
                 return primary.length() > 3 ? primary.substring(0, 3) : primary;
         }
@@ -606,8 +689,9 @@ public final class MatroskaSubtitleExtractor {
                 long payloadStart = position + idField.bytes + sizeField.bytes;
                 long marker = (1L << (7 * sizeField.bytes)) - 1;
                 long size = sizeField.value;
-                long payloadEnd = size == marker || size == 0 ? end
-                        : Math.min(end, payloadStart + size);
+                // 只有全 1 的长度才是「未知长度」（往后读到父元素结尾）。
+                // 长度为 0 就是空元素，别把它当成整段吞掉，否则后面的兄弟元素全被跳过。
+                long payloadEnd = size == marker ? end : Math.min(end, payloadStart + size);
                 if (payloadEnd < payloadStart || payloadStart > end) {
                     position += 1;
                     continue;

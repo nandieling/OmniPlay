@@ -28,6 +28,7 @@ struct SettingsView: View {
     @AppStorage("defaultSub") var defaultSub = "chi"
     @AppStorage("playbackQualityMode") var playbackQualityMode = "balanced"
     @AppStorage("playBluRayExtras") var playBluRayExtras = false
+    @AppStorage("webDAVISOUseSystemMount") var webDAVISOUseSystemMount = true
     
     @AppStorage(AppThemeResolver.colorKey) var appTheme = ThemeType.appleLight.rawValue
     @AppStorage(AppThemeResolver.styleKey) var appThemeStyle = ThemeStyle.classic.rawValue
@@ -229,7 +230,10 @@ struct SettingsView: View {
                     .help("切换后新打开的播放窗口会生效。")
 
                     Toggle("播放蓝光花絮", isOn: $playBluRayExtras)
-                        .help("默认关闭。关闭时蓝光 BDMV 会按 STREAM 文件大小自动选择主电影；开启后会按文件编号播放包含花絮在内的所有 STREAM 视频。")
+                        .help("默认关闭。关闭时蓝光 BDMV 会按 BDMV/PLAYLIST 的播放列表挑主电影，没有播放列表时再按 STREAM 文件大小猜；开启后会按文件编号播放包含花絮在内的所有 STREAM 视频。")
+
+                    Toggle("WebDAV 蓝光 ISO 用系统挂载播放", isOn: $webDAVISOUseSystemMount)
+                        .help("默认开启。开启后 WebDAV 源里的 ISO 先尝试系统挂载再交给蓝光库播放，进度条、起始位置和主片段选择都与直接打开本地 ISO 一致；关闭后改用内置的 Range 直读代理，服务器挂载不通时可以试试切换。")
                 }
                 
                 Section(header: settingsHeader("短剧刮削").padding(.top, 10)) {

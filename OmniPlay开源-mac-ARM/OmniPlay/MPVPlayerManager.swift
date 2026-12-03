@@ -1070,6 +1070,19 @@ class MPVPlayerManager: ObservableObject {
         return count
     }
 
+    /// 只能在控制队列上用：引擎已经在放这条轨就别再写一遍 `sid`/`aid`。
+    /// 重复写同一条字幕会让 mpv 把字幕解码器拆掉重建、libass 重新出一帧，
+    /// 用户看到的就是「刚起播卡一下」。外挂字幕挂上之后紧跟来的那趟补选最容易踩到：
+    /// `sub-add ... select` 已经把轨选上了，轨道数变化又触发一次按偏好补选。
+    private func applyTrackSelection(_ mpv: OpaquePointer?, property: String, id: Int64, logLine: String? = nil) {
+        var current: Int64 = -1
+        if mpv_get_property(mpv, property, MPV_FORMAT_INT64, &current) == 0, current == id { return }
+        mpv_set_property_string(mpv, property, id == -1 ? "no" : "\(id)")
+        if let logLine {
+            log(logLine)
+        }
+    }
+
     /// 只能在控制队列上用：取 `track-list` 指定区间里的字幕轨（id + 标题）
     private func subtitleTracks(in range: Range<Int64>, mpv: OpaquePointer?) -> [(id: Int64, title: String)] {
         var result: [(id: Int64, title: String)] = []
@@ -1098,7 +1111,7 @@ class MPVPlayerManager: ObservableObject {
 
     /// 只能在控制队列上用：`sub-add` 的 select 不总会落地，挂完直接按 id 点名要的那条
     private func selectSubtitleTrackById(_ mpv: OpaquePointer?, id: Int64) {
-        mpv_set_property_string(mpv, "sid", "\(id)")
+        applyTrackSelection(mpv, property: "sid", id: id)
         hasUserSelectedSubtitleTrack = true
     }
 
@@ -1402,8 +1415,25 @@ class MPVPlayerManager: ObservableObject {
                 }
             }
             
-            let defaultSub = UserDefaults.standard.string(forKey: "defaultSub") ?? "chi"
-            if defaultSub == "no" { mpv_set_property_string(self.mpv, "sid", "no") } else { mpv_set_property_string(self.mpv, "sid", "auto") }
+            let applyInitialSubtitleSelection: (Bool) -> Void = { mountedPreferredSidecar in
+                let defaultSub = UserDefaults.standard.string(forKey: "defaultSub") ?? "chi"
+                if defaultSub == "no" {
+                    mpv_set_property_string(self.mpv, "sid", "no")
+                } else if mountedPreferredSidecar {
+                    // 同名外挂字幕已经按 id 点过名了，别再 sid=auto 把它抢回内嵌轨
+                    self.log("字幕选择：沿用刚挂上的同名外挂字幕")
+                } else {
+                    mpv_set_property_string(self.mpv, "sid", "auto")
+                }
+            }
+            if isBluRay {
+                applyInitialSubtitleSelection(false)
+            } else {
+                // 外挂字幕赶在第一次轮询之前挂：这会儿播放还被按住（holdsVideoStart）或者
+                // 刚起步，mpv 重开字幕解码的开销落在起播窗口里，用户看不到掉帧。
+                self.applySidecarSubtitlesIfNeeded(for: urls[0], signature: "0|\(urls[0].path)",
+                                                   then: applyInitialSubtitleSelection)
+            }
             
             DispatchQueue.main.async {
                 self.isPlaying = !holdsVideoStart
@@ -1859,27 +1889,27 @@ class MPVPlayerManager: ObservableObject {
             if let savedAudioSignature,
                let savedAudioIndex = newAudioDescriptors.firstIndex(where: { $0.signature == savedAudioSignature }) {
                 let savedAudioId = newAudioIds[savedAudioIndex]
-                mpv_set_property_string(self.mpv, "aid", "\(savedAudioId)")
-                self.log("restored audio track id=\(savedAudioId)")
+                self.applyTrackSelection(self.mpv, property: "aid", id: savedAudioId,
+                                         logLine: "restored audio track id=\(savedAudioId)")
             }
 
             var preferredSubtitleId: Int64?
             var restoredSubtitlePreference = false
             if savedSubtitleSignature == Self.disabledSubtitlePreference {
-                mpv_set_property_string(self.mpv, "sid", "no")
+                self.applyTrackSelection(self.mpv, property: "sid", id: -1,
+                                         logLine: "restored subtitles disabled")
                 restoredSubtitlePreference = true
-                self.log("restored subtitles disabled")
             } else if let savedSubtitleSignature,
                       let savedSubtitleIndex = newSubtitleDescriptors.firstIndex(where: { $0.signature == savedSubtitleSignature }) {
                 preferredSubtitleId = newSubIds[savedSubtitleIndex + 1]
-                mpv_set_property_string(self.mpv, "sid", "\(preferredSubtitleId!)")
+                self.applyTrackSelection(self.mpv, property: "sid", id: preferredSubtitleId!,
+                                         logLine: "restored subtitle id=\(preferredSubtitleId!)")
                 restoredSubtitlePreference = true
-                self.log("restored subtitle id=\(preferredSubtitleId!)")
             } else if !self.hasAppliedDefaultSubtitleForCurrentLoad && !self.hasUserSelectedSubtitleTrack {
                 preferredSubtitleId = Self.preferredSubtitleId(defaultSub: defaultSub, subtitleTracks: subtitleTracks)
                 if let preferredSubtitleId {
-                    mpv_set_property_string(self.mpv, "sid", "\(preferredSubtitleId)")
-                    self.log("auto selected subtitle id=\(preferredSubtitleId) defaultSub=\(defaultSub)")
+                    self.applyTrackSelection(self.mpv, property: "sid", id: preferredSubtitleId,
+                                             logLine: "auto selected subtitle id=\(preferredSubtitleId) defaultSub=\(defaultSub)")
                 }
             }
 
@@ -2098,10 +2128,14 @@ class MPVPlayerManager: ObservableObject {
     static let sidecarSubtitleExtensions: [String] = ["sup", "srt", "ass", "ssa", "sub", "vtt", "idx"]
 
     /// 给正在播放的条目补挂同目录同名外挂字幕。只能在控制队列上调用。
-    private func applySidecarSubtitlesIfNeeded(for url: URL, signature: String) {
-        guard sidecarSignatureForCurrentFile != signature else { return }
+    /// `then` 在挂载流程结束时回到控制队列上，参数是「同名那条外挂字幕是否已经挂上并选中」。
+    /// 起播那一趟要用它：外挂字幕要在 mpv 还没开始放的时候挂，别等第一轮轮询才 `sub-add`
+    /// ——边放边挂会让 mpv 重开一次字幕解码，实测起播那一秒白掉 24 帧。
+    private func applySidecarSubtitlesIfNeeded(for url: URL, signature: String,
+                                               then followUp: ((Bool) -> Void)? = nil) {
+        guard sidecarSignatureForCurrentFile != signature else { followUp?(false); return }
         sidecarSignatureForCurrentFile = signature
-        guard url.isFileURL else { return }
+        guard url.isFileURL else { followUp?(false); return }
         let directory = url.deletingLastPathComponent()
         let stem = url.deletingPathExtension().lastPathComponent
         let extensions = Self.sidecarSubtitleExtensions
@@ -2123,7 +2157,10 @@ class MPVPlayerManager: ObservableObject {
                 }
             }
             let candidates = exact + tagged
-            guard !candidates.isEmpty else { return }
+            guard !candidates.isEmpty else {
+                self.runOnControlQueue { followUp?(false) }
+                return
+            }
             // `.sup` 要先包成 mpv 认得的 TS，这一步得读完整个字幕文件，留在当前后台队列上做
             let preferredSource = exact.first
             let mounts = candidates.map { (source: $0, playable: PGSSubtitleWrapper.playableURL(for: $0)) }
@@ -2142,6 +2179,7 @@ class MPVPlayerManager: ObservableObject {
                         added += 1
                     }
                     self.log("外挂字幕：\(url.lastPathComponent) 挂上 \(added)/\(mounts.count) 条；\(self.subtitleTrackSummary(mpv))")
+                    followUp?(false)
                     return
                 }
                 // 同名那份是用户明摆着要的那条：其余只挂不选，最后把同名的选上
@@ -2165,7 +2203,8 @@ class MPVPlayerManager: ObservableObject {
                     }
                 }
                 let wrapped = preferredPlayable.pathExtension.lowercased() == "ts" ? "，PGS 已包成 TS" : ""
-                self.log("外挂字幕：\(url.lastPathComponent) 挂上 \(added)/\(mounts.count) 条，选中 \(preferredSource.lastPathComponent)\(wrapped)")
+                self.log("外挂字幕：\(url.lastPathComponent) 挂上 \(added)/\(mounts.count) 条，选中 \(preferredSource.lastPathComponent)\(wrapped)（起播前挂载）")
+                followUp?(true)
             }
         }
     }

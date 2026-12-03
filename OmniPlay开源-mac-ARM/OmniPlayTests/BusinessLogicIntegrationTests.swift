@@ -165,6 +165,147 @@ struct BusinessLogicIntegrationTests {
         #expect(MediaNameParser.selectedBluRayStreamIndices(from: splitMain, includeExtras: false) == [0, 1])
     }
 
+    /// 造一段够用的 .mpls 字节：只要 MPLS 魔数 + clip 引用，解析按出现顺序取引用。
+    private func fakeMPLS(clips: [String], prefixed: Bool = true, lowercase: Bool = false) -> Data {
+        var bytes = [UInt8]("MPLS0300".utf8)
+        bytes.append(contentsOf: [UInt8](repeating: 0, count: 44))
+        for clip in clips {
+            let marker: String
+            if prefixed {
+                marker = "p\(clip)M2TS"
+            } else {
+                marker = lowercase ? "\(clip.lowercased())m2ts" : "\(clip)M2TS"
+            }
+            bytes.append(contentsOf: [UInt8](marker.utf8))
+            bytes.append(contentsOf: [UInt8](repeating: 0, count: 60))
+        }
+        return Data(bytes)
+    }
+
+    @Test("MPLS clip refs come out in playback order")
+    func bluRayPlaylistClipNamesReadsRefsInOrder() {
+        let main = (725...761).map { String(format: "%05d", $0) }
+        #expect(MediaNameParser.bluRayPlaylistClipNames(from: fakeMPLS(clips: main)) == main)
+        // 整条列表都没有 'p' 前缀时才降级扫 "00725M2TS"，大小写混写也认
+        #expect(MediaNameParser.bluRayPlaylistClipNames(from: fakeMPLS(clips: ["00725"], prefixed: false, lowercase: true)) == ["00725"])
+        // 有前缀的写法优先：字幕表里重复出现的裸 clip 名不该被当成播放段
+        var noisy = [UInt8]("MPLS0300".utf8)
+        noisy.append(contentsOf: [UInt8](repeating: 0, count: 44))
+        for raw in ["p00725M2TS", "00720M2TS", "00720M2TS", "00720M2TS", "p00726M2TS", "00720M2TS"] {
+            noisy.append(contentsOf: [UInt8](raw.utf8))
+            noisy.append(contentsOf: [UInt8](repeating: 0, count: 60))
+        }
+        #expect(MediaNameParser.bluRayPlaylistClipNames(from: Data(noisy)) == ["00725", "00726"])
+        #expect(MediaNameParser.bluRayPlaylistClipNames(from: Data("not a playlist".utf8)) == [])
+        #expect(MediaNameParser.bluRayPlaylistClipNames(from: Data()) == [])
+        // 语言标签之类的杂字节不该被当成 clip 引用
+        #expect(MediaNameParser.bluRayPlaylistClipNames(from: fakeMPLS(clips: ["00725", "00726"])) == ["00725", "00726"])
+    }
+
+    @Test("Main feature follows the playlist, not the biggest single clip")
+    func bluRayMainFeatureFollowsPlaylist() {
+        // 黑鹰坠落 2in1 的实测形状：正片 = 00725…00761 共 37 段、约 84GB，
+        // 压制工具又塞了一批各引一段的分章播放列表（最大单段 13.6GB 在片子中间）。
+        let mainClips = (725...761).map { String(format: "%05d", $0) }
+        let mainSizes: [String: Int64] = Dictionary(uniqueKeysWithValues: mainClips.enumerated().map {
+            ($1, Int64(1_000_000_000) + Int64($0) * 300_000_000)
+        })
+        // 2in1 盘里那条把 2160p 与 1080p 混在一起的菜单列表：引用体积比正片还大，但毫无连续性
+        let hdClips = (765...782).map { String(format: "%05d", $0) }
+        let hdSizes: [String: Int64] = Dictionary(uniqueKeysWithValues: hdClips.enumerated().map {
+            ($1, Int64(200_000_000) + Int64($0) * 10_000_000)
+        })
+        // 引用体积刻意做得比正片还大，只有「连续性」这一项能把它压下去
+        let mixed = mainClips + hdClips
+        let sizes = mainSizes.merging(hdSizes) { $1 }
+        let chapterPlaylists = mainClips.map { [$0] }
+        let playlists = chapterPlaylists + [mixed, mainClips]
+
+        let selected = MediaNameParser.selectedBluRayPlaylistClipNames(playlists: playlists) { sizes[$0] }
+        #expect(selected == mainClips, "要选连续 37 段的正片列表，别选体积更大的混合菜单列表")
+
+        // 播放列表引用了盘里没有的 clip：整条作废，交给上层退回按体积猜
+        let broken = ["00725", "00999"]
+        #expect(MediaNameParser.selectedBluRayPlaylistClipNames(playlists: [broken]) { sizes[$0] } == nil)
+        // 只有一段可挑时不冒进，按体积猜已经够准
+        #expect(MediaNameParser.selectedBluRayPlaylistClipNames(playlists: [["00753"]]) { sizes[$0] } == nil)
+    }
+
+    // MARK: - 蓝光片段时长（Range 直读代理下的进度条靠它）
+
+    /// 造一段够用的 TS 字节：`prefixBytes` 模拟蓝光 m2ts 每包多出来的 4 字节等时时间戳。
+    private func syntheticTSStream(
+        packetCount: Int, startPTS: Int64, stepPTS: Int64, prefixBytes: Int, stride: Int
+    ) -> [UInt8] {
+        func pes(_ pts: Int64) -> [UInt8] {
+            var bytes = [UInt8](repeating: 0, count: 14)
+            bytes[0] = 0x00; bytes[1] = 0x00; bytes[2] = 0x01; bytes[3] = 0xE0
+            bytes[6] = 0x80
+            bytes[7] = 0xC0                      // PTS_DTS_flags = 11
+            bytes[8] = 0x0A
+            bytes[9] = UInt8(0x21 | ((((pts >> 30) & 0x07) & 0x07) << 1))
+            bytes[10] = UInt8((pts >> 22) & 0xFF)
+            bytes[11] = UInt8(0x01 | (((pts >> 15) & 0x7F) << 1))
+            bytes[12] = UInt8((pts >> 7) & 0xFF)
+            bytes[13] = UInt8(0x01 | ((pts & 0x7F) << 1))
+            return bytes
+        }
+        let packetSize = stride
+        var buffer: [UInt8] = []
+        for index in 0..<packetCount {
+            for _ in 0..<prefixBytes { buffer.append(0) }
+            var packet = [UInt8](repeating: 0, count: packetSize - prefixBytes)
+            packet[0] = 0x47
+            packet[1] = 0x40                     // PUSI = 1
+            packet[2] = 0x00
+            packet[3] = 0x10                     // 只有 payload，没有适应域
+            let pts = startPTS + stepPTS * Int64(index)
+            let payload = pes(pts)
+            for (offset, byte) in payload.enumerated() where 4 + offset < packet.count {
+                packet[4 + offset] = byte
+            }
+            buffer.append(contentsOf: packet)
+        }
+        return buffer
+    }
+
+    @Test("Blu-ray clip timestamps are read from the TS packets")
+    func clipTimestampsComeFromTSPackets() {
+        let start: Int64 = 54_000_000
+        let step: Int64 = 90_000
+        // 蓝光 m2ts：192 字节包 = 4 字节时间戳前缀 + 188 字节 TS 包，起点不是 0
+        // 每一包都带 PES 时间戳：首尾都要读到，尾部少读一包，整片时长就短一截
+        let m2ts = syntheticTSStream(packetCount: 64, startPTS: start, stepPTS: step, prefixBytes: 4, stride: 192)
+        #expect(RemoteISOClipProbe.timestamps(in: m2ts, absoluteStart: 0, wantFirst: true) == start)
+        #expect(RemoteISOClipProbe.timestamps(in: m2ts, absoluteStart: 0, wantFirst: false) == start + step * 63)
+        // 切片从包中间开始读也得对齐（尾部 Range 就是从文件中间切的）
+        let misalignedOffset = 4 + 192 * 7
+        #expect(RemoteISOClipProbe.timestamps(
+            in: Array(m2ts[misalignedOffset...]), absoluteStart: Int64(misalignedOffset), wantFirst: true
+        ) == start + step * 7)
+        // 纯 .ts（188 字节包、没有前缀）也认
+        let rawTS = syntheticTSStream(packetCount: 32, startPTS: start, stepPTS: step, prefixBytes: 0, stride: 188)
+        #expect(RemoteISOClipProbe.timestamps(in: rawTS, absoluteStart: 0, wantFirst: true) == start)
+        #expect(RemoteISOClipProbe.timestamps(in: rawTS, absoluteStart: 0, wantFirst: false) == start + step * 31)
+    }
+
+    @Test("Garbage bytes never fake a clip length")
+    func clipTimestampsRejectGarbage() {
+        #expect(RemoteISOClipProbe.timestamps(in: [UInt8](repeating: 0, count: 4096), absoluteStart: 0, wantFirst: true) == nil)
+        #expect(RemoteISOClipProbe.timestamps(in: [UInt8](), absoluteStart: 0, wantFirst: false) == nil)
+        // 有同步字节但没有 PES：也得不出来，别让进度条拿 0 当整片
+        var syncOnly = [UInt8](repeating: 0, count: 192 * 16)
+        var index = 4
+        while index < syncOnly.count {
+            syncOnly[index] = 0x47
+            syncOnly[index + 1] = 0x40
+            syncOnly[index + 3] = 0x10
+            index += 192
+        }
+        #expect(RemoteISOClipProbe.timestamps(in: syncOnly, absoluteStart: 0, wantFirst: true) == nil)
+        #expect(RemoteISOClipProbe.timestamps(in: syncOnly, absoluteStart: 0, wantFirst: false) == nil)
+    }
+
     @Test("Blu-ray package key groups every STREAM clip of one disc")
     func bluRayPackageKeyGroupsDiscStreams() {
         let fate = "劇場版「Fate／stay night [Heaven's Feel]」 Ⅱ.lost butterfly 2019 1080P Blu-ray AVC DTS-HD MA 5.1-SweetDreamDay/BDMV/STREAM"

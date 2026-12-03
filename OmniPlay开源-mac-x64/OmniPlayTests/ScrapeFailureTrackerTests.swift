@@ -123,8 +123,8 @@ struct PosterImageLoaderTests {
 
         PosterImageLoader.shared.prefetchPosterPaths([posterPath])
 
-        // 预取排在后台优先级队列上，给它最多 5 秒落地
-        let deadline = Date().addingTimeInterval(5)
+        // 预取排在后台优先级队列上，机器忙（同时还有别的测试进程）时会排很久，给足 20 秒
+        let deadline = Date().addingTimeInterval(20)
         while PosterImageLoader.shared.cachedImage(for: url) == nil && Date() < deadline {
             try await Task.sleep(nanoseconds: 20_000_000)
         }

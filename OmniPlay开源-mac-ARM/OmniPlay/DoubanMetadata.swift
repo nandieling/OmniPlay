@@ -1,7 +1,7 @@
 import Foundation
 import GRDB
 
-struct DoubanMetadata: Codable, FetchableRecord, PersistableRecord {
+struct DoubanMetadata: Codable, Equatable, FetchableRecord, PersistableRecord {
     var movieId: Int64
     var subjectId: String
     var subjectURL: String

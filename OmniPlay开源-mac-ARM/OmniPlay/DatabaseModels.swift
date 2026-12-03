@@ -569,7 +569,7 @@ nonisolated final class WebDAVCredentialStore: @unchecked Sendable {
 }
 
 // 2. 电影元数据 (TMDB)
-struct Movie: Codable, FetchableRecord, PersistableRecord {
+struct Movie: Codable, Equatable, FetchableRecord, PersistableRecord {
     var id: Int64?
     var title: String
     var releaseDate: String?
@@ -709,7 +709,7 @@ struct TVShow: Codable, FetchableRecord, PersistableRecord {
 }
 
 // 4. 视频文件
-struct VideoFile: Codable, FetchableRecord, PersistableRecord {
+struct VideoFile: Codable, Equatable, FetchableRecord, PersistableRecord {
     var id: String
     var sourceId: Int64
     var relativePath: String

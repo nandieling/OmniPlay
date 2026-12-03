@@ -127,6 +127,131 @@ enum MediaNameParser {
         return cluster.isEmpty ? [largest] : cluster
     }
 
+    // MARK: - 蓝光主片段：以 BDMV/PLAYLIST 的播放列表为准
+
+    /// 从一条 .mpls 里按播放顺序取出它引用的 clip 名（"00725" 这种主干，不含扩展名）。
+    ///
+    /// 不去硬啃 MPLS 的字段偏移：各家压制工具写出来的 PlayItem / STN 排布差别很大
+    /// （黑鹰坠落这张盘的 ClipInformationFile 就只落在 STN 的 "p00725M2TS" 里，
+    /// 按规范偏移取 NumberOfPlayItems 会拿到 14 而实际是 37 段），但 clip 引用一定会以
+    /// "pNNNNNM2TS" / "NNNNNM2TS" 的形式出现在文件里，出现顺序就是播放顺序。
+    nonisolated static func bluRayPlaylistClipNames(from data: Data) -> [String] {
+        let bytes = [UInt8](data)
+        guard bytes.count >= 14,
+              bytes[0] == UInt8(ascii: "M"), bytes[1] == UInt8(ascii: "P"),
+              bytes[2] == UInt8(ascii: "L"), bytes[3] == UInt8(ascii: "S") else { return [] }
+        // 先只认 STN 里 "p00725M2TS" 这种带前缀的写法：每个 PlayItem 恰好一条，出现顺序就是播放
+        // 顺序。全盘扫 "00725M2TS" 会把字幕表里重复的 clip 名也捞进来（黑鹰坠落这张盘的
+        // 00095.mpls 能扫出 202 个引用），所以只在一条列表里连一个带前缀的都没有时才降级扫。
+        let strict = scanBluRayPlaylistClipNames(bytes, requireClipPrefix: true)
+        return strict.isEmpty ? scanBluRayPlaylistClipNames(bytes, requireClipPrefix: false) : strict
+    }
+
+    private nonisolated static func scanBluRayPlaylistClipNames(
+        _ bytes: [UInt8], requireClipPrefix: Bool
+    ) -> [String] {
+        let digitRange = UInt8(ascii: "0")...UInt8(ascii: "9")
+        func isM2TS(_ slice: ArraySlice<UInt8>) -> Bool {
+            // 传进来的是 ArraySlice，下标是相对切片起点的绝对位置，必须先转成数组再按 0..3 取
+            let value = Array(slice)
+            guard value.count == 4 else { return false }
+            return value[1] == UInt8(ascii: "2")
+                && (value[0] == UInt8(ascii: "M") || value[0] == UInt8(ascii: "m"))
+                && (value[2] == UInt8(ascii: "T") || value[2] == UInt8(ascii: "t"))
+                && (value[3] == UInt8(ascii: "S") || value[3] == UInt8(ascii: "s"))
+        }
+
+        var names: [String] = []
+        var index = 4
+        while index + 5 <= bytes.count {
+            let hasPrefix = bytes[index] == UInt8(ascii: "p") || bytes[index] == UInt8(ascii: "P")
+            if requireClipPrefix, !hasPrefix {
+                index += 1
+                continue
+            }
+            let digitsStart = hasPrefix ? index + 1 : index
+            guard digitsStart + 5 <= bytes.count,
+                  (digitsStart..<(digitsStart + 5)).allSatisfy({ digitRange.contains(bytes[$0]) }),
+                  digitsStart + 9 <= bytes.count,
+                  isM2TS(bytes[(digitsStart + 5)..<(digitsStart + 9)]) else {
+                index += 1
+                continue
+            }
+            if let name = String(bytes: bytes[digitsStart..<(digitsStart + 5)], encoding: .ascii) {
+                names.append(name)
+            }
+            index = digitsStart + 9
+        }
+
+        // 同一段在一条列表里可能被写很多遍，按首次出现保序去重
+        var seen = Set<String>()
+        var ordered: [String] = []
+        for name in names where !seen.contains(name) {
+            seen.insert(name)
+            ordered.append(name)
+        }
+        return ordered
+    }
+
+    /// 多条播放列表里挑主片：引用总字节数最大的那条，返回它的 clip 顺序（重复引用只保留一次）。
+    ///
+    /// 为什么按引用体积而不是按段数或最大单文件：黑鹰坠落这张 2in1 盘里正片是 37 段共 84GB，
+    /// 压制工具另外塞了一批只引一段的分章播放列表（6.9GB 一条），按段数会选分章列表，
+    /// 按最大单文件又会只留中间那段 13.6GB 的战斗戏——正是「进度条 17 分 29 秒、从中间开始播」
+    /// 的由来。引用体积把「整条片长」和「哪个版本更大」两件事一起解决了。
+    nonisolated static func selectedBluRayPlaylistClipNames(
+        playlists: [[String]],
+        sizeOfClip: (String) -> Int64?
+    ) -> [String]? {
+        var bestNames: [String]?
+        var bestScore: Double = 0
+        for playlist in playlists {
+            var seen = Set<String>()
+            var ordered: [String] = []
+            var totalBytes: Int64 = 0
+            var usable = true
+            for name in playlist where !seen.contains(name) {
+                seen.insert(name)
+                guard let size = sizeOfClip(name), size > 0 else {
+                    usable = false
+                    break
+                }
+                ordered.append(name)
+                totalBytes += size
+            }
+            guard usable, ordered.count >= 2 else { continue }
+            let score = bluRayPlaylistScore(clipNames: ordered, totalBytes: totalBytes)
+            guard score > bestScore else { continue }
+            bestScore = score
+            bestNames = ordered
+        }
+        return bestNames
+    }
+
+    /// 播放列表打分：引用体积 × 连续性权重（0.25 ~ 1）。
+    ///
+    /// 正片的分段一定是连续的 clip 号（这张盘是 00725…00761），而 2in1 盘里另有一条菜单列表
+    /// 把 2160p 和 1080p 两个版本混在一起引用，体积 89.8GB 比正片的 84.7GB 还大，却毫无连续性
+    /// （最长连续段只有 2 段）。纯按体积会选中那条菜单列表，播成两个版本；按体积加权连续性
+    /// 就能把正片挑出来。clip 号不是数字的老盘退回纯体积。
+    private nonisolated static func bluRayPlaylistScore(clipNames: [String], totalBytes: Int64) -> Double {
+        let numbers = clipNames.compactMap { Int($0) }
+        guard numbers.count == clipNames.count, numbers.count >= 2 else { return Double(totalBytes) }
+        let sorted = numbers.sorted()
+        var longest = 1
+        var current = 1
+        for index in 1..<sorted.count {
+            if sorted[index] == sorted[index - 1] + 1 {
+                current += 1
+                longest = max(longest, current)
+            } else {
+                current = 1
+            }
+        }
+        let contiguity = Double(longest) / Double(sorted.count)
+        return Double(totalBytes) * (0.25 + 0.75 * contiguity)
+    }
+
     nonisolated static func cleanedTitleSource(from rawPath: String) -> String {
         var textToParse = rawPath
         if rawPath.contains("BDMV") || rawPath.hasSuffix(".m2ts") || rawPath.hasSuffix(".m2t") {

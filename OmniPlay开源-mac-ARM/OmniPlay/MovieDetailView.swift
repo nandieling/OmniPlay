@@ -2,7 +2,7 @@ import SwiftUI
 import GRDB
 
 // 🌟 高级剧集菜单的数据模型
-struct EpisodeItem: Identifiable {
+struct EpisodeItem: Identifiable, Equatable {
     let id: String
     let file: VideoFile
     let season: Int
@@ -38,6 +38,9 @@ struct MovieDetailView: View {
     @State private var loadFileDetailsTask: Task<Void, Never>? = nil
     
     @State private var localPoster: NSImage? = nil
+    /// 已经解码进 `localPoster` 的那张海报路径：路径没变就别再解一次，
+    /// 换一张 NSImage 等于让毛玻璃背景和所有剧集缩略图重建一次，看着就是闪一下。
+    @State private var localPosterPath: String? = nil
     @State private var displayMovieTitle: String
     @State private var playbackAlertMessage = ""
     @State private var showPlaybackAlert = false
@@ -348,7 +351,7 @@ struct MovieDetailView: View {
         }
         // 🌟 监听海报下载完成，刷新毛玻璃背景
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("PosterUpdated_\(PosterManager.shared.cacheFileName(for: displayedMovie.posterPath ?? ""))"))) { _ in
-            refreshLocalPoster()
+            refreshLocalPoster(force: true)
         }
         .onReceive(NotificationCenter.default.publisher(for: .libraryUpdated)) { notification in
             let preferredFileId = notification.userInfo?[LibraryUpdateUserInfoKey.preferredVideoFileId] as? String
@@ -423,7 +426,10 @@ struct MovieDetailView: View {
                 try DoubanMetadata.fetchOne(db, key: movieId)
             }
             await MainActor.run {
-                self.doubanMetadata = metadata?.isInvalidPlaceholder == true ? nil : metadata
+                let next = metadata?.isInvalidPlaceholder == true ? nil : metadata
+                // 库更新广播会连着触发这里的刷新，评分/类型/导演/演员/简介全挂在
+                // doubanMetadata 上，重复赋值一次就把整块信息区重排一遍，即「闪一下」
+                if self.doubanMetadata != next { self.doubanMetadata = next }
             }
         }
     }
@@ -446,7 +452,7 @@ struct MovieDetailView: View {
                 return try Movie.fetchOne(db, key: currentMovieId)
             }
             await MainActor.run {
-                if let refreshed {
+                if let refreshed, refreshed != displayedMovie {
                     displayedMovie = refreshed
                     displayMovieTitle = refreshed.title
                 }
@@ -460,15 +466,22 @@ struct MovieDetailView: View {
         }
     }
 
-    private func refreshLocalPoster() {
-        guard let path = displayedMovie.posterPath,
+    private func refreshLocalPoster(force: Bool = false) {
+        let path = displayedMovie.posterPath
+        // 同一条海报路径只解码一次：换一张 NSImage 等于让 `radius: 80` 的毛玻璃背景和
+        // 所有剧集缩略图的 fallbackImage 重建一次，看着就是闪一下。
+        // 读失败也记住这条路径（海报下载完成会走 PosterUpdated 广播，那时 force 重解）。
+        if !force, localPosterPath == path { return }
+        guard let path,
               let localURL = PosterManager.shared.getLocalPosterURL(for: path),
               let data = try? Data(contentsOf: localURL),
               let image = NSImage(data: data) else {
             localPoster = nil
+            localPosterPath = path
             return
         }
         localPoster = image
+        localPosterPath = path
     }
 
     private func seasonSortPriority(_ season: Int) -> Int {
@@ -742,46 +755,57 @@ struct MovieDetailView: View {
                 
                 await MainActor.run {
                     guard !Task.isCancelled else { return }
-                    self.videoFiles = sortedEpisodes.map(\.file); self.allEpisodes = sortedEpisodes; self.availableSeasons = seasons; self.isTVShow = isShow
-                    self.cacheSupportByFileId = Dictionary(
+                    // 只有进度、时长这类字段真变了才值得重排；库更新广播常常什么也没变，
+                    // 照样赋值就是把整页（含剧集网格）白重建一次
+                    let newFiles = sortedEpisodes.map(\.file)
+                    let newCacheSupport = Dictionary(
                         uniqueKeysWithValues: sourcePairs.map { pair in
                             (pair.0.id, cacheManager.supportsCaching(mediaSource: pair.1))
                         }
                     )
+                    if self.videoFiles != newFiles { self.videoFiles = newFiles }
+                    if self.allEpisodes != sortedEpisodes { self.allEpisodes = sortedEpisodes }
+                    if self.availableSeasons != seasons { self.availableSeasons = seasons }
+                    if self.isTVShow != isShow { self.isTVShow = isShow }
+                    if self.cacheSupportByFileId != newCacheSupport { self.cacheSupportByFileId = newCacheSupport }
+                    var resolvedSeason = self.selectedSeason
+                    var resolvedFileId = self.currentVideoFileId
                     if let explicitPreferredFileId,
                        !explicitPreferredFileId.isEmpty,
                        let preferredEpisode = sortedEpisodes.first(where: { $0.id == explicitPreferredFileId }) {
-                        self.selectedSeason = preferredEpisode.season
-                        self.currentVideoFileId = preferredEpisode.id
+                        resolvedSeason = preferredEpisode.season
+                        resolvedFileId = preferredEpisode.id
                     } else if let preservedSeason, seasons.contains(preservedSeason) {
-                        self.selectedSeason = preservedSeason
+                        resolvedSeason = preservedSeason
                         if let preservedFileId,
                            let preservedEpisode = sortedEpisodes.first(where: { $0.id == preservedFileId && $0.season == preservedSeason }),
                            (hasUnfinishedPlaybackProgress(preservedEpisode.file)
                             || nextUpEpisode(in: preservedSeason, from: sortedEpisodes) == nil) {
-                            self.currentVideoFileId = preservedEpisode.id
+                            resolvedFileId = preservedEpisode.id
                         } else {
-                            self.currentVideoFileId = nextUpEpisode(in: preservedSeason, from: sortedEpisodes)?.id
+                            resolvedFileId = nextUpEpisode(in: preservedSeason, from: sortedEpisodes)?.id
                         }
                     } else if let preservedFileId, let preservedEpisode = sortedEpisodes.first(where: { $0.id == preservedFileId }) {
                         let nextUp = nextUpEp
                         if hasUnfinishedPlaybackProgress(preservedEpisode.file) || nextUp == nil {
-                            self.selectedSeason = preservedEpisode.season
-                            self.currentVideoFileId = preservedEpisode.id
+                            resolvedSeason = preservedEpisode.season
+                            resolvedFileId = preservedEpisode.id
                         } else {
-                            self.selectedSeason = nextUp?.season ?? preservedEpisode.season
-                            self.currentVideoFileId = nextUp?.id ?? preservedEpisode.id
+                            resolvedSeason = nextUp?.season ?? preservedEpisode.season
+                            resolvedFileId = nextUp?.id ?? preservedEpisode.id
                         }
                     } else if let target = nextUpEp {
-                        self.selectedSeason = target.season
-                        self.currentVideoFileId = target.id
+                        resolvedSeason = target.season
+                        resolvedFileId = target.id
                     } else if let first = sortedEpisodes.first {
-                        self.selectedSeason = first.season
-                        self.currentVideoFileId = first.id
+                        resolvedSeason = first.season
+                        resolvedFileId = first.id
                     } else {
-                        self.selectedSeason = 1
-                        self.currentVideoFileId = nil
+                        resolvedSeason = 1
+                        resolvedFileId = nil
                     }
+                    if self.selectedSeason != resolvedSeason { self.selectedSeason = resolvedSeason }
+                    if self.currentVideoFileId != resolvedFileId { self.currentVideoFileId = resolvedFileId }
                 }
             } catch { }
         }

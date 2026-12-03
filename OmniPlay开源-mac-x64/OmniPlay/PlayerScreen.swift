@@ -30,6 +30,85 @@ private struct RemoteISOFile {
     let extents: [RemoteISOExtent]
 }
 
+/// 从 TS / m2ts 字节里量片段时长用的时间戳扫描。
+/// 单独放一个类型，单元用例才能直接打在「对齐 + 取 PES 时间戳」这段逻辑上。
+enum RemoteISOClipProbe {
+    /// 在一段字节里找 PES 时间戳（90kHz）。`wantFirst` 取第一个，否则取最后一个。
+    nonisolated static func timestamps(in buffer: [UInt8], absoluteStart: Int64, wantFirst: Bool) -> Int64? {
+        guard let alignment = packetAlignment(in: buffer, absoluteStart: absoluteStart) else { return nil }
+        let stride = alignment.stride
+        var best: Int64?
+        var offset = alignment.start
+        // 只要求包头的 5 字节可读，包尾交给 pesTimestamp 自己判边界：
+        // 不然尾部那一包会被整个循环漏掉
+        while offset + 5 <= buffer.count {
+            if buffer[offset] == 0x47, ((buffer[offset + 1] >> 6) & 1) == 1 {
+                let adaptation = (buffer[offset + 3] >> 4) & 3
+                let payload = adaptation == 2 || adaptation == 3
+                    ? offset + 5 + Int(buffer[offset + 4])
+                    : offset + 4
+                if let pts = pesTimestamp(in: buffer, at: payload) {
+                    if wantFirst { return pts }
+                    if best == nil || pts > best! { best = pts }
+                }
+            }
+            offset += stride
+        }
+        return best
+    }
+
+    /// TS 包定长：蓝光 m2ts 是 188 字节包 + 4 字节等时时间戳 = 192，纯 .ts 就是 188。
+    /// 靠连续若干个包里都能看到同步字节 0x47 来确认对齐，别拿偏移猜；
+    /// 起点找错，后面每条片段都会扫不出时间戳。
+    nonisolated static func packetAlignment(in buffer: [UInt8], absoluteStart: Int64) -> (start: Int, stride: Int)? {
+        for stride in [192, 188] {
+            // 先按绝对偏移对齐的那一档试，对不上再逐字节找（压制工具偶尔塞自己的前缀）
+            let aligned = Int((Int64(stride) - (absoluteStart % Int64(stride))) % Int64(stride))
+            if aligned < buffer.count, buffer[aligned] == 0x47, holdsSync(buffer, start: aligned, stride: stride) {
+                return (aligned, stride)
+            }
+            var index = 0
+            let probeEnd = min(buffer.count, stride * 2)
+            while index < probeEnd {
+                if buffer[index] == 0x47, holdsSync(buffer, start: index, stride: stride) {
+                    return (index, stride)
+                }
+                index += 1
+            }
+        }
+        return nil
+    }
+
+    nonisolated static func holdsSync(_ buffer: [UInt8], start: Int, stride: Int) -> Bool {
+        var offset = start
+        for _ in 0..<8 {
+            guard offset < buffer.count, buffer[offset] == 0x47 else { return false }
+            offset += stride
+        }
+        return true
+    }
+
+    nonisolated static func pesTimestamp(in buffer: [UInt8], at offset: Int) -> Int64? {
+        guard offset >= 0, offset + 14 <= buffer.count,
+              buffer[offset] == 0x00, buffer[offset + 1] == 0x00, buffer[offset + 2] == 0x01 else { return nil }
+        let streamID = buffer[offset + 3]
+        guard streamID >= 0xBD, streamID <= 0xEF else { return nil }
+        let flags = (buffer[offset + 7] >> 6) & 3
+        guard flags == 2 || flags == 3 else { return nil }
+        let b0 = Int64(buffer[offset + 9])
+        let b1 = Int64(buffer[offset + 10])
+        let b2 = Int64(buffer[offset + 11])
+        let b3 = Int64(buffer[offset + 12])
+        let b4 = Int64(buffer[offset + 13])
+        var pts = ((b0 >> 1) & 0x07) << 30
+        pts |= b1 << 22
+        pts |= (b2 >> 1) << 15
+        pts |= b3 << 7
+        pts |= b4 >> 1
+        return pts & ((1 << 33) - 1)
+    }
+}
+
 /// 远程 ISO 直读的取数节奏。WebDAV 服务器在公网那头，每个 Range 请求都要付一次首字节往返
 /// （几十到几百毫秒）。原来「取一块 512KB、发一块」严格串行，实测吞吐被钉在 3MB/s 上下，
 /// 而 2160p 原盘动辄要 6~10MB/s，缓冲几秒就抽干，看成片就是一卡一卡。
@@ -591,7 +670,192 @@ private final class RemoteISOImageParser {
         throw RemoteISOPlaybackError.noPlayableStreams
     }
 
+    /// 主片段选择：先按 BDMV/PLAYLIST 里的播放列表定，解析不出来再退回按体积/时长猜。
+    ///
+    /// 老办法只看 STREAM 目录里单个文件的大小，正片被切成几十段的原盘就会挑错：
+    /// 黑鹰坠落 2in1 的正片是 00725…00761 共 37 段，而最大的那段（13.6GB）在片子中间，
+    /// WebDAV 播下来只放了那一段，进度条停在 17 分 29 秒、画面从电影中间开始。
+    /// - Returns: 按播放顺序排好的片段、选择依据（写进日志方便对着实盘排查），
+    ///   以及每条片段的播放时长（量不出来给空数组，上层按老逻辑走）。
+    func bluRayMainFeatureStreamFiles(includeExtras: Bool) async throws
+        -> (files: [RemoteISOFile], selection: String, durations: [Double]) {
+        let streamFiles = try await bluRayStreamFiles()
+        let orderedAll = streamFiles.sorted(by: Self.isPlaybackOrdered)
+        guard !includeExtras, streamFiles.count > 1 else {
+            return (orderedAll, includeExtras ? "all-streams(extras)" : "single-stream", [])
+        }
+        if let playlistFiles = try? await bluRayFilesFromPlaylists(streamFiles: streamFiles), !playlistFiles.isEmpty {
+            let durations = await clipDurations(for: playlistFiles)
+            return (playlistFiles, "playlist", durations)
+        }
+        let candidates = streamFiles.map {
+            MediaNameParser.BluRayStreamCandidate(fileName: $0.fileName, fileSize: $0.size, duration: 0)
+        }
+        let indexes = MediaNameParser.selectedBluRayStreamIndices(from: candidates, includeExtras: false)
+        let picked = indexes.map { streamFiles[$0] }.sorted(by: Self.isPlaybackOrdered)
+        let durations = await clipDurations(for: picked)
+        return (picked, "size-heuristic", durations)
+    }
+
+    /// 量出每条片段的播放时长：只读片段的开头与结尾各一小段，取最早与最晚的 PES 时间戳。
+    /// 一条片段两次 Range 请求，几十段并发跑完一般在一两秒内。
+    ///
+    /// 非得自己量，是因为代理模式下 mpv 只报当前那一条 m2ts 的时长：黑鹰坠落实测进度条
+    /// 显示成第一条片段的 11 分 03 秒，整片其实是 2 个多小时。
+    /// - Returns: 与 `files` 一一对应的秒数；任何一条量不出来就整体作废，交回老逻辑。
+    func clipDurations(for files: [RemoteISOFile], budget: TimeInterval = 8) async -> [Double] {
+        guard files.count > 1, files.count <= 200 else { return [] }
+        let reader = self.reader
+        let deadline = Date().addingTimeInterval(budget)
+        let results = await withTaskGroup(of: (Int, Double?).self, returning: [Double?].self) { group in
+            for (index, file) in files.enumerated() {
+                group.addTask {
+                    guard Date() < deadline, !Task.isCancelled else { return (index, nil) }
+                    return (index, await Self.probeClipDuration(of: file, reader: reader))
+                }
+            }
+            var values = [Double?](repeating: nil, count: files.count)
+            for await (index, value) in group {
+                values[index] = value
+            }
+            return values
+        }
+        let durations = results.compactMap { $0 }
+        guard durations.count == files.count, durations.allSatisfy({ $0 > 0 }) else { return [] }
+        return durations
+    }
+
+    private nonisolated static func probeClipDuration(of file: RemoteISOFile, reader: RemoteISOHTTPByteReader) async -> Double? {
+        let headLength = Int(Swift.min(file.size, 1_000_000))
+        guard headLength > 0,
+              let headData = try? await reader.read(file: file, offset: 0, length: headLength),
+              let startPTS = RemoteISOClipProbe.timestamps(in: [UInt8](headData), absoluteStart: 0, wantFirst: true) else { return nil }
+
+        var endPTS = startPTS
+        let tailLength = Int(Swift.min(file.size, 4_000_000))
+        if tailLength > headLength {
+            let tailOffset = file.size - Int64(tailLength)
+            if let tailData = try? await reader.read(file: file, offset: tailOffset, length: tailLength),
+               let last = RemoteISOClipProbe.timestamps(in: [UInt8](tailData), absoluteStart: tailOffset, wantFirst: false) {
+                endPTS = max(endPTS, last)
+            }
+        }
+        guard endPTS > startPTS else { return nil }
+        let seconds = Double(endPTS - startPTS) / 90_000.0
+        return seconds.isFinite && seconds > 0 ? seconds : nil
+    }
+
+    private static func isPlaybackOrdered(_ lhs: RemoteISOFile, _ rhs: RemoteISOFile) -> Bool {
+        let lhsKey = MediaNameParser.bluRayStreamPlaybackSortKey(for: lhs.fileName)
+        let rhsKey = MediaNameParser.bluRayStreamPlaybackSortKey(for: rhs.fileName)
+        if lhsKey.number != rhsKey.number { return lhsKey.number < rhsKey.number }
+        return lhsKey.name < rhsKey.name
+    }
+
+    /// 用播放列表定位主片段；任何一环对不上就返回 nil，让上层退回按体积猜。
+    private func bluRayFilesFromPlaylists(streamFiles: [RemoteISOFile]) async throws -> [RemoteISOFile]? {
+        var filesByStem: [String: RemoteISOFile] = [:]
+        for file in streamFiles {
+            let stem = (file.fileName as NSString).deletingPathExtension
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            guard !stem.isEmpty else { continue }
+            filesByStem[stem] = file
+        }
+        let blobs = try await readBluRayPlaylistData()
+        guard !blobs.isEmpty else { return nil }
+        let playlists = blobs.map { MediaNameParser.bluRayPlaylistClipNames(from: $0) }
+        guard let selected = MediaNameParser.selectedBluRayPlaylistClipNames(
+            playlists: playlists,
+            sizeOfClip: { filesByStem[$0.lowercased()]?.size }
+        ) else { return nil }
+
+        var picked: [RemoteISOFile] = []
+        for name in selected {
+            guard let file = filesByStem[name.lowercased()] else { return nil }
+            picked.append(file)
+        }
+        // 只有一段时按体积猜已经够用，不必冒播放列表解析不准的风险
+        guard picked.count > 1 else { return nil }
+        return picked
+    }
+
+    /// 读 BDMV/PLAYLIST 下的 .mpls。单文件不大但每个都要一次 Range 往返，
+    /// 限量、限总量，够挑主片就行，别让开机播放先去啃几百个花絮列表。
+    private func readBluRayPlaylistData(limit: Int = 200, maxBytes: Int = 4 * 1024 * 1024) async throws -> [Data] {
+        let rootICB = try await bootstrapUDFRootDirectory()
+        let playlistICB: UDFLongAD
+        if let icb = try? await traverseUDFPath(rootICB: rootICB, components: ["BDMV", "PLAYLIST"]) {
+            playlistICB = icb
+        } else if let icb = try await searchUDFBluRayPlaylistDirectory(in: rootICB, depth: 0, visited: 0) {
+            playlistICB = icb
+        } else {
+            throw RemoteISOPlaybackError.pathNotFound("BDMV/PLAYLIST")
+        }
+
+        let entries = try await readUDFDirectory(icb: playlistICB)
+            .filter { !$0.isDirectory && $0.name.lowercased().hasSuffix(".mpls") }
+            .prefix(limit)
+
+        var blobs: [Data] = []
+        var consumed = 0
+        for entry in entries {
+            guard consumed < maxBytes else { break }
+            guard let fileEntry = try? await readUDFFileEntry(icb: entry.icb),
+                  fileEntry.informationLength > 0 else { continue }
+            let length = Int(Swift.min(fileEntry.informationLength, 256 * 1024))
+            guard let data = try? await readAbsoluteExtents(fileEntry.extents, maxLength: length),
+                  !data.isEmpty else { continue }
+            blobs.append(data)
+            consumed += data.count
+        }
+        return blobs
+    }
+
+    private func searchUDFBluRayPlaylistDirectory(
+        in directoryICB: UDFLongAD, depth: Int, visited: Int
+    ) async throws -> UDFLongAD? {
+        guard depth <= 4, visited < 256 else { return nil }
+        let entries = try await readUDFDirectory(icb: directoryICB)
+        if let bdmv = entries.first(where: { $0.isDirectory && $0.name.caseInsensitiveCompare("BDMV") == .orderedSame }) {
+            let bdmvEntries = try await readUDFDirectory(icb: bdmv.icb)
+            if let playlist = bdmvEntries.first(where: {
+                $0.isDirectory && $0.name.caseInsensitiveCompare("PLAYLIST") == .orderedSame
+            }) {
+                return playlist.icb
+            }
+        }
+        for entry in entries where entry.isDirectory {
+            let name = entry.name.lowercased()
+            guard name != "certificate", name != "any!" else { continue }
+            if let found = try? await searchUDFBluRayPlaylistDirectory(
+                in: entry.icb, depth: depth + 1, visited: visited + 1) {
+                return found
+            }
+        }
+        return nil
+    }
+
     private func parseUDFBluRayStreamFiles() async throws -> [RemoteISOFile] {
+        let rootICB = try await bootstrapUDFRootDirectory()
+        let streamICB = try await locateUDFBluRayStreamDirectory(rootICB: rootICB)
+        let entries = try await readUDFDirectory(icb: streamICB)
+
+        var files: [RemoteISOFile] = []
+        for entry in entries where !entry.isDirectory {
+            let lower = entry.name.lowercased()
+            guard lower.hasSuffix(".m2ts") || lower.hasSuffix(".m2t") || lower.hasSuffix(".ts") else { continue }
+            let fileEntry = try await readUDFFileEntry(icb: entry.icb)
+            let extents = limitedExtents(fileEntry.extents, length: fileEntry.informationLength)
+            guard fileEntry.informationLength > 0, !extents.isEmpty else { continue }
+            files.append(RemoteISOFile(path: "BDMV/STREAM/\(entry.name)", fileName: entry.name, size: fileEntry.informationLength, extents: extents))
+        }
+        return files
+    }
+
+    /// UDF 引导：锚点 → 分区 → 逻辑卷描述符 → 根目录 ICB。分区缓存是实例状态，
+    /// 每次重新引导都先清空，STREAM 与 PLAYLIST 两条路径共用这一段。
+    private func bootstrapUDFRootDirectory() async throws -> UDFLongAD {
         partitionsByNumber.removeAll()
         partitionsByReference.removeAll()
         metadataPartitionMapsByReference.removeAll()
@@ -640,20 +904,7 @@ private final class RemoteISOImageParser {
         guard let fileSetAD else { throw RemoteISOPlaybackError.invalidUDF }
         let fileSetDescriptor = try await readDescriptor(at: fileSetAD)
         guard fileSetDescriptor.uint16LE(at: 0) == 256 else { throw RemoteISOPlaybackError.invalidUDF }
-        let rootICB = parseLongAD(fileSetDescriptor, offset: 400)
-        let streamICB = try await locateUDFBluRayStreamDirectory(rootICB: rootICB)
-        let entries = try await readUDFDirectory(icb: streamICB)
-
-        var files: [RemoteISOFile] = []
-        for entry in entries where !entry.isDirectory {
-            let lower = entry.name.lowercased()
-            guard lower.hasSuffix(".m2ts") || lower.hasSuffix(".m2t") || lower.hasSuffix(".ts") else { continue }
-            let fileEntry = try await readUDFFileEntry(icb: entry.icb)
-            let extents = limitedExtents(fileEntry.extents, length: fileEntry.informationLength)
-            guard fileEntry.informationLength > 0, !extents.isEmpty else { continue }
-            files.append(RemoteISOFile(path: "BDMV/STREAM/\(entry.name)", fileName: entry.name, size: fileEntry.informationLength, extents: extents))
-        }
-        return files
+        return parseLongAD(fileSetDescriptor, offset: 400)
     }
 
     private func findUDFAnchor() async throws -> Data {
@@ -1143,6 +1394,8 @@ struct PlayerScreen: View {
     @State private var blurayRootPath: String? = nil
     @State private var attachedDiscImageMountPaths: [String] = []
     @State private var remoteISOProxyRouteIDs: [String] = []
+    /// Range 直读代理下每条片段的播放时长（与 mpv 播放列表一一对应），空数组表示没量出来。
+    @State private var remoteISOClipDurations: [Double] = []
     
     @State private var showControls = true
     @State private var isCursorHidden = false
@@ -1264,7 +1517,36 @@ struct PlayerScreen: View {
         return allPlaylistFiles.indices.contains(index) ? index : nil
     }
 
+    /// Range 直读代理放的是盘里连着的一段段 m2ts：mpv 只报当前这一条的时长，
+    /// 整片时间轴得自己按「前面几条时长之和 + 当前这条里的位置」拼出来。
+    private var remoteISOPlaylistIndex: Int? {
+        let durations = remoteISOClipDurations
+        guard durations.count > 1 else { return nil }
+        return min(max(playerManager.currentPlaylistIndex, 0), durations.count - 1)
+    }
+
+    private var remoteISOPlaylistTimeline: (position: Double, duration: Double)? {
+        let durations = remoteISOClipDurations
+        guard let index = remoteISOPlaylistIndex else { return nil }
+        let total = durations.reduce(0, +)
+        guard total > 0 else { return nil }
+        let elapsedBefore = durations.prefix(index).reduce(0, +)
+        let currentDuration = durations[index]
+        let local = currentDuration > 0
+            ? min(max(playerManager.currentTimePos, 0), currentDuration)
+            : max(playerManager.currentTimePos, 0)
+        return (min(elapsedBefore + local, total), total)
+    }
+
+    /// 进度条按整片走：多段电影，或者代理模式下的多段蓝光。
+    private var usesWholeMovieTimeline: Bool {
+        isMultipartMoviePlayback || remoteISOPlaylistTimeline != nil
+    }
+
     private var playerTimeline: (position: Double, duration: Double) {
+        if let remoteTimeline = remoteISOPlaylistTimeline {
+            return remoteTimeline
+        }
         guard isMultipartMoviePlayback, let currentIndex = currentPlaylistFileIndex else {
             return (max(playerManager.currentTimePos, 0), max(playerManager.duration, 0))
         }
@@ -1336,7 +1618,7 @@ struct PlayerScreen: View {
         ZStack {
             Slider(
                 value: Binding(
-                    get: { isMultipartMoviePlayback ? playerTimelinePosition : playerManager.position },
+                    get: { usesWholeMovieTimeline ? playerTimelinePosition : playerManager.position },
                     set: { newValue in
                         seekPlayerTimeline(to: newValue)
                         resetHideTimer()
@@ -1345,7 +1627,7 @@ struct PlayerScreen: View {
             )
             .tint(.red)
 
-            if isMultipartMoviePlayback && playerTimelineSegments.count > 1 {
+            if usesWholeMovieTimeline && playerTimelineSegments.count > 1 {
                 GeometryReader { proxy in
                     ForEach(playerTimelineSegments) { segment in
                         let segmentWidth = max(1, proxy.size.width * CGFloat(segment.widthRatio))
@@ -1380,6 +1662,25 @@ struct PlayerScreen: View {
     }
 
     private func seekPlayerTimeline(to newPosition: Float) {
+        if let currentIndex = remoteISOPlaylistIndex, remoteISOClipDurations.count > 1 {
+            let remoteTotal = remoteISOClipDurations.reduce(0, +)
+            guard remoteTotal > 0 else { return }
+            let remoteTarget = min(max(Double(newPosition), 0), 1) * remoteTotal
+            var remoteCursor = 0.0
+            for (index, duration) in remoteISOClipDurations.enumerated() {
+                if remoteTarget <= remoteCursor + duration || index == remoteISOClipDurations.count - 1 {
+                    let localPosition = min(max(remoteTarget - remoteCursor, 0), duration)
+                    if index == currentIndex {
+                        playerManager.seekAbsolute(seconds: localPosition)
+                    } else {
+                        playerManager.playPlaylistIndex(index, startPosition: localPosition)
+                    }
+                    return
+                }
+                remoteCursor += duration
+            }
+            return
+        }
         guard isMultipartMoviePlayback,
               let currentIndex = currentPlaylistFileIndex else {
             playerManager.setPosition(newPosition)
@@ -1529,9 +1830,9 @@ struct PlayerScreen: View {
 
                         
                         HStack {
-                            Text(isMultipartMoviePlayback ? playerTimelineCurrentText : playerManager.currentTime).font(.caption.monospacedDigit())
+                            Text(usesWholeMovieTimeline ? playerTimelineCurrentText : playerManager.currentTime).font(.caption.monospacedDigit())
                             playbackTimelineSlider
-                            Text(isMultipartMoviePlayback ? playerTimelineDurationText : playerManager.remainingTime).font(.caption.monospacedDigit())
+                            Text(usesWholeMovieTimeline ? playerTimelineDurationText : playerManager.remainingTime).font(.caption.monospacedDigit())
                         }
                         
                         HStack(spacing: 16) {
@@ -2302,7 +2603,10 @@ struct PlayerScreen: View {
         } ?? []
         let progressToSave = playbackSnapshot.timePos.isFinite ? playbackSnapshot.timePos : playerManager.currentTimePos
         let snapshotDuration = playbackSnapshot.duration.isFinite ? playbackSnapshot.duration : 0.0
-        let durationToSave = snapshotDuration > 0 ? snapshotDuration : playerManager.duration
+        let fallbackDuration = snapshotDuration > 0 ? snapshotDuration : playerManager.duration
+        // 代理模式放多段蓝光时引擎只报当前那一段，整片时长用量出来的值
+        let durationToSave = max(remoteISOPlaylistTimeline?.duration ?? 0, fallbackDuration)
+        let progressForCompletionCheck = remoteISOPlaylistTimeline?.position ?? progressToSave
         let isTVPlaybackAtClose = isTVPlayback
         traceClose("snapshot fileId=\(fileIdToSave ?? "nil") playlistIndex=\(playbackSnapshot.playlistIndex) filename=\(playbackSnapshot.filename ?? "nil") progress=\(progressToSave) duration=\(durationToSave) isTV=\(isTVPlaybackAtClose) snapshotOwnFile=\(snapshotBelongsToFile)")
         forceCursorVisible()
@@ -2333,13 +2637,13 @@ struct PlayerScreen: View {
                 // 别人的进度和时长不能往这一条上写，否则一秒没看的下一集会被盖成已播。
                 if snapshotBelongsToFile, var file = try VideoFile.fetchOne(db, key: fileId) {
                     let resolvedDuration = max(durationToSave, file.duration)
-                    let finished = resolvedDuration > 0 && (progressToSave / resolvedDuration) >= 0.95
+                    let finished = resolvedDuration > 0 && (progressForCompletionCheck / resolvedDuration) >= 0.95
                     let thresholded = progressToSave > 5.0 ? progressToSave : 0.0
                     if finished {
                         Self.applyFinishedPlaybackState(
                             to: &file,
                             observedDuration: durationToSave,
-                            observedProgress: progressToSave
+                            observedProgress: progressForCompletionCheck
                         )
                         if let movieId = file.movieId { movieIds.append(movieId) }
                     } else {
@@ -2392,6 +2696,35 @@ struct PlayerScreen: View {
         return targetWindow.styleMask.contains(.fullScreen)
     }
     
+    /// WebDAV 上的蓝光 ISO 是否优先走「系统挂载 + libbluray」。默认开：
+    /// 那样主片段选择、起始位置、总时长全部由蓝光库负责，和直接打开本地 ISO 一模一样；
+    /// 关掉就退回自研 Range 代理（吞吐更可控，但主片段要自己按播放列表挑）。
+    /// 把量出来的整片时长写回库：详情页的进度条读的就是这条记录，等不到关窗那一刻。
+    /// 只朝大改，别把本地直开已经写好的准确时长拉小。
+    private func persistMeasuredTotalDuration(_ total: Double, for fileID: String?) {
+        guard total > 0, total.isFinite, let fileID, let dbQueue = AppDatabase.shared.dbQueue else { return }
+        Task.detached(priority: .utility) {
+            do {
+                let updated = try await dbQueue.write { db -> Bool in
+                    guard var file = try VideoFile.fetchOne(db, key: fileID), total > file.duration else { return false }
+                    file.duration = total
+                    try file.update(db)
+                    return true
+                }
+                if !updated { return }
+            } catch {
+                print("[PlayerScreen] 蓝光整片时长写库失败 fileId=\(fileID) error=\(error)")
+            }
+            await MainActor.run {
+                NotificationCenter.default.post(name: .libraryUpdated, object: nil)
+            }
+        }
+    }
+
+    private static var prefersWebDAVSystemMountForISO: Bool {
+        UserDefaults.standard.object(forKey: "webDAVISOUseSystemMount") as? Bool ?? true
+    }
+
     @MainActor private func applyPreparedPlayback(
         files: [VideoFile],
         sourceBasePath: String,
@@ -2499,13 +2832,44 @@ struct PlayerScreen: View {
                 candidates.append(("origin", originURL, sourcePathComponents + fileComponents))
             }
 
+            // NetFS 认 webdav/webdavs 这套自己的 scheme：有些服务器用 http(s) 直接挂不上，
+            // 换成 dav 前缀就能挂。原始写法排在前面，换 scheme 的只当补一次机会。
+            var allCandidates = candidates
+            for candidate in candidates {
+                guard let davURL = netFSWebDAVSchemeURL(from: candidate.mountURL) else { continue }
+                allCandidates.append((candidate.label + "+dav", davURL, candidate.relativeComponents))
+            }
+
             var seen = Set<String>()
-            return candidates.filter { candidate in
+            return allCandidates.filter { candidate in
                 let key = candidate.mountURL.absoluteString + "|" + candidate.relativeComponents.joined(separator: "/")
                 guard !seen.contains(key) else { return false }
                 seen.insert(key)
                 return !candidate.relativeComponents.isEmpty
             }
+        }
+
+        /// http→webdav、https→webdavs；已经是 dav 系或者认不出 scheme 时返回 nil。
+        func netFSWebDAVSchemeURL(from url: URL) -> URL? {
+            guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                  let scheme = components.scheme?.lowercased() else { return nil }
+            switch scheme {
+            case "http", "webdav":
+                components.scheme = "webdav"
+            case "https", "webdavs":
+                components.scheme = "webdavs"
+            default:
+                return nil
+            }
+            return components.url
+        }
+
+        /// 挂载点可能留着上次没卸干净的空壳，也可能整个挂载已经失效：真读出第一个字节才算数，
+        /// 不然宁可让上层的 Range 代理去播，也别拿着一个读不动的路径当可播放文件。
+        func isReadableFile(_ url: URL) -> Bool {
+            guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
+            defer { try? handle.close() }
+            return (try? handle.read(upToCount: 1))?.isEmpty == false
         }
 
         func webDAVMountedISOPlaybackURL(for file: VideoFile, remoteURL: URL) async -> URL? {
@@ -2516,12 +2880,19 @@ struct PlayerScreen: View {
             }
 
             let credential = webDAVCredential
+            // 挂载是同步阻塞调用，候选里还有换 scheme 的写法：给整轮试挂一个总时限，
+            // 到点就去走 Range 代理，别让用户对着一个转圈的播放窗等 NAS 回话。
+            let mountDeadline = Date().addingTimeInterval(12)
             for candidate in webDAVISOMountCandidates(for: file, remoteURL: remoteURL) {
+                if Date() >= mountDeadline {
+                    log("WebDAV ISO mount give up label=\(candidate.label) exceeded deadline")
+                    break
+                }
                 let mountRoot = URL(fileURLWithPath: NSHomeDirectory())
                     .appendingPathComponent("Library/Caches/OmniPlay/WebDAVMounts")
                     .appendingPathComponent(stableMountKey(for: candidate.mountURL), isDirectory: true)
                 let localURL = mountedLocalURL(pathComponents: candidate.relativeComponents, mountRoot: mountRoot)
-                if FileManager.default.fileExists(atPath: localURL.path) {
+                if isReadableFile(localURL) {
                     log("WebDAV ISO using existing mounted path=\(localURL.path) label=\(candidate.label)")
                     return localURL
                 }
@@ -2559,7 +2930,7 @@ struct PlayerScreen: View {
                     }
                 }.value
 
-                if FileManager.default.fileExists(atPath: localURL.path) {
+                if isReadableFile(localURL) {
                     log("WebDAV ISO mount ready label=\(candidate.label) status=\(result.status) path=\(localURL.path)")
                     return localURL
                 }
@@ -2646,31 +3017,20 @@ struct PlayerScreen: View {
             let reader = RemoteISOHTTPByteReader(url: remoteURL, credential: readerCredential)
             do {
                 let isoSize = try await reader.contentLength(hint: file.fileSize)
-                let streamFiles = try await RemoteISOImageParser(reader: reader, isoSize: isoSize).bluRayStreamFiles()
                 let includeExtras = UserDefaults.standard.bool(forKey: "playBluRayExtras")
-                let candidates = streamFiles.map {
-                    MediaNameParser.BluRayStreamCandidate(
-                        fileName: $0.fileName,
-                        fileSize: $0.size,
-                        duration: 0
-                    )
-                }
-                let selectedIndexes = MediaNameParser.selectedBluRayStreamIndices(
-                    from: candidates,
-                    includeExtras: includeExtras
-                )
-                let selectedFiles = selectedIndexes.map { streamFiles[$0] }.sorted { lhs, rhs in
-                    let lhsKey = MediaNameParser.bluRayStreamPlaybackSortKey(for: lhs.fileName)
-                    let rhsKey = MediaNameParser.bluRayStreamPlaybackSortKey(for: rhs.fileName)
-                    if lhsKey.number != rhsKey.number { return lhsKey.number < rhsKey.number }
-                    return lhsKey.name < rhsKey.name
-                }
+                let selection = try await RemoteISOImageParser(reader: reader, isoSize: isoSize)
+                    .bluRayMainFeatureStreamFiles(includeExtras: includeExtras)
+                let selectedFiles = selection.files
                 guard !selectedFiles.isEmpty else { throw RemoteISOPlaybackError.noPlayableStreams }
 
                 let registration = try RemoteISOStreamProxy.shared.register(files: selectedFiles, reader: reader)
                 remoteISOProxyRouteIDs.append(contentsOf: registration.routeIDs)
+                remoteISOClipDurations = selection.durations
+                let probedTotal = selection.durations.reduce(0, +)
                 let names = selectedFiles.map { "\($0.fileName):\($0.size)" }.joined(separator: ",")
-                log("Remote ISO proxy ready source=\(sourceKind.rawValue) isoSize=\(isoSize) streams=\(streamFiles.count) selected=\(selectedFiles.count) includeExtras=\(includeExtras) files=\(names)")
+                log("Remote ISO proxy ready source=\(sourceKind.rawValue) isoSize=\(isoSize) selection=\(selection.selection) selected=\(selectedFiles.count) includeExtras=\(includeExtras) probedTotal=\(String(format: "%.1f", probedTotal)) files=\(names)")
+                // 量好的整片时长当场写库，详情页进度条不用等关窗才更新
+                persistMeasuredTotalDuration(probedTotal, for: file.id)
                 return registration
             } catch {
                 log("Remote ISO proxy failed source=\(sourceKind.rawValue) error=\(error)")
@@ -3019,14 +3379,25 @@ struct PlayerScreen: View {
             && sourceKind == .webdav
             && !originalTargetSourceURL.isFileURL
             && isISOFile(targetFile)
-        let remoteISOProxyRegistration = requiresRemoteISO
-            ? await remoteISOProxyPlaybackRegistration(for: targetFile, remoteURL: originalTargetSourceURL)
-            : nil
-        let mountedISOPlaybackURL = sourceKind == .webdav
-            && requiresRemoteISO
-            && remoteISOProxyRegistration == nil
-            ? await webDAVMountedISOPlaybackURL(for: targetFile, remoteURL: originalTargetSourceURL)
-            : nil
+        // WebDAV 上的蓝光 ISO 优先用系统挂载 + libbluray：主片段选择、起始位置、总时长都交给蓝光库，
+        // 跟从访达直接打开本地 ISO 完全一个行为（进度条就是整片长度）。挂载不通再退回自研的
+        // Range 代理自己挑片段，两条都不通才报错。设置里可以反过来让代理优先。
+        let prefersSystemMount = requiresRemoteISO && Self.prefersWebDAVSystemMountForISO
+        var mountedISOPlaybackURL: URL? = nil
+        var remoteISOProxyRegistration: RemoteISOProxyRegistration? = nil
+        if requiresRemoteISO {
+            remoteISOClipDurations = []
+            if prefersSystemMount {
+                mountedISOPlaybackURL = await webDAVMountedISOPlaybackURL(for: targetFile, remoteURL: originalTargetSourceURL)
+            }
+            if mountedISOPlaybackURL == nil {
+                remoteISOProxyRegistration = await remoteISOProxyPlaybackRegistration(for: targetFile, remoteURL: originalTargetSourceURL)
+            }
+            // 代理优先的模式下，代理不通再拿系统挂载兜一次底（老顺序）
+            if mountedISOPlaybackURL == nil && remoteISOProxyRegistration == nil && !prefersSystemMount {
+                mountedISOPlaybackURL = await webDAVMountedISOPlaybackURL(for: targetFile, remoteURL: originalTargetSourceURL)
+            }
+        }
         if requiresRemoteISO && remoteISOProxyRegistration == nil && mountedISOPlaybackURL == nil {
             errorMessage = "无法播放 WebDAV ISO：远程 Range 解析失败，系统挂载也失败。请确认服务器支持 Range 请求，或使用 SMB/NFS 源播放 ISO。"
             return false
